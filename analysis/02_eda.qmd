@@ -14,6 +14,9 @@ library(here)
 library(dplyr)
 library(survey)
 library(gtsummary)
+library(ggplot2)
+library(tidyr)
+library(Hmisc)
 source(here("R", "derive_variables.R"))
 ```
 
@@ -35,7 +38,7 @@ design_crp <- subset(design_crp_full,
   ELIGSTAT == 1 & RIDSTATR == 2 & RIDAGEYR >= 20 & PERMTH_EXM > 0 & !is.na(LBXCRP))
 ```
 
-## variables and lables
+## Variables and lables
 ```{r}
 vars <- c("RIDAGEYR", "sex", "race_eth", "education", "INDFMPIR", "BMXBMI",
           "smoking", "diabetes_dx", "LBXGH", "LBXCRP")
@@ -68,20 +71,27 @@ tbl_crp <- tbl_svysummary(
 ) %>% 
   add_overall()
 
+tbl_crp
+
 ```
 
 ## Table 1 – HbA1c branch
 ```{r}
+vars_hba1c <- setdiff(vars, "LBXCRP")
+lab_hba1c  <- lab[!grepl("^LBXCRP", sapply(lab, function(f) as.character(f)[2]))]
+
 tbl_hba1c <- tbl_svysummary(
   design_hba1c,
-  include = all_of(vars),
-  label = lab,
+  include = all_of(vars_hba1c),
+  label = lab_hba1c,
   statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
                    all_categorical() ~ "{p}%"),
   digits = all_continuous() ~ 1,
   missing = "ifany",
   missing_text = "Missing"
 ) 
+
+tbl_hba1c
 
 ```
 
@@ -94,36 +104,69 @@ cat_vars <- c(sex = "Sex", race_eth = "Race / ethnicity", education = "Education
 d <- design_crp$variables
 d$w <- weights(design_crp)
 
-# order of x labels: variable, then its levels
-lvl_order <- unlist(lapply(names(cat_vars), function(v)
-  paste(cat_vars[[v]], levels(d[[v]]), sep = " - ")))
+res <- do.call(rbind, lapply(names(cat_vars), function(v) {
+  do.call(rbind, lapply(levels(d[[v]]), function(lev) {
+    f <- as.formula(paste0("~I(", v, " == '", lev, "')"))
+    r <- svyby(f, ~crp_cat, design_crp, svyciprop, vartype = "ci", na.rm = TRUE)
+    names(r)[2:4] <- c("prop", "ci_l", "ci_u")
+    r$var <- cat_vars[[v]]
+    r$level <- lev
+    r
+  }))
+}))
+res$level <- factor(res$level, levels = unique(res$level))
 
-props <- d %>%
-  select(SDDSRVYR, crp_cat, w, all_of(names(cat_vars))) %>%
-  mutate(across(all_of(names(cat_vars)), as.character)) %>%
-  pivot_longer(all_of(names(cat_vars)), names_to = "var", values_to = "level") %>%
-  filter(!is.na(level)) %>%
-  group_by(var, SDDSRVYR, crp_cat) %>%
-  mutate(den = sum(w)) %>%                      # weighted denominator (non-missing only)
-  group_by(var, level, SDDSRVYR, crp_cat) %>%
-  summarise(prop = sum(w) / first(den), .groups = "drop") %>%
-  mutate(var_lab = cat_vars[var],
-         label = factor(paste(var_lab, level, sep = " - "), levels = lvl_order))
-
-ggplot(props, aes(x = label, y = prop, fill = crp_cat)) +
-  geom_boxplot(width = 0.7, linewidth = 0.3, outlier.size = 0.8) +
-  facet_grid(~var_lab, scales = "free_x", space = "free_x") +
+ggplot(res, aes(x = level, y = prop, colour = crp_cat)) +
+  geom_pointrange(aes(ymin = ci_l, ymax = ci_u), position = position_dodge(width = 0.6)) +
+  facet_grid(~var, scales = "free_x", space = "free_x") +
   scale_y_continuous(labels = scales::percent) +
-  scale_fill_brewer(palette = "Blues", name = "CRP") +
-  labs(x = NULL, y = "Weighted proportion across NHANES cycles",
-       caption = "Each box summarises 8 cycle-specific weighted proportions.") +
+  scale_colour_viridis_d(end = 0.8, name = "CRP") +
+  labs(x = NULL, y = "Weighted proportion (95% CI)") +
   theme_minimal() +
   theme(legend.position = "top", panel.grid.minor = element_blank(),
         axis.text.x = element_text(angle = 45, hjust = 1))
 ```
 
 ```{r}
+d <- design_crp$variables
+d$w <- weights(design_crp)
 
+cont_vars <- c(RIDAGEYR = "Age (years)", INDFMPIR = "Income-to-poverty ratio",
+               BMXBMI = "BMI (kg/m²)", LBXGH = "HbA1c (%)")
+
+box_cont <- d %>%
+  select(crp_cat, w, all_of(names(cont_vars))) %>%
+  pivot_longer(all_of(names(cont_vars)), names_to = "var", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  group_by(var, crp_cat) %>%
+  summarise(
+    ymin   = Hmisc::wtd.quantile(value, w, probs = 0.05),
+    lower  = Hmisc::wtd.quantile(value, w, probs = 0.25),
+    middle = Hmisc::wtd.quantile(value, w, probs = 0.50),
+    upper  = Hmisc::wtd.quantile(value, w, probs = 0.75),
+    ymax   = Hmisc::wtd.quantile(value, w, probs = 0.95),
+    .groups = "drop"
+  ) %>%
+  mutate(var = factor(cont_vars[var], levels = cont_vars))
+
+ggplot(box_cont, aes(x = crp_cat, fill = crp_cat)) +
+  geom_boxplot(aes(ymin = ymin, lower = lower, middle = middle, upper = upper, ymax = ymax),
+               stat = "identity", width = 0.6, linewidth = 0.3) +
+  facet_wrap(~var, scales = "free_y", nrow = 1) +
+  scale_fill_brewer(palette = "Blues", guide = "none") +
+  labs(x = "CRP", y = NULL, caption = "Weighted medians and IQR; whiskers = 5th-95th percentiles.") +
+  theme_minimal() +
+  theme(panel.grid.minor = element_blank())
+```
+
+```{r}
+n_summary <- bind_rows(
+  CRP   = design_crp$variables   %>% summarise(n = n(), deaths = sum(MORTSTAT == 1, na.rm = TRUE)),
+  HbA1c = design_hba1c$variables %>% summarise(n = n(), deaths = sum(MORTSTAT == 1, na.rm = TRUE)),
+  .id = "branch"
+)
+
+n_summary
 ```
 
 
